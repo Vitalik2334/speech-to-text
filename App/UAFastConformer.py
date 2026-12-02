@@ -6,13 +6,14 @@ profiling.attach_profiler(app), який обгортає методи Dictation
 слухає app.events. Вимкнути: PROFILE = False або аргумент --no-profile.
 
 Компіляція:
-uv run python -m PyInstaller --noconfirm --clean --onedir --windowed --name UAFastConformerNew3 --contents-directory libs --collect-all onnx_asr --collect-all onnxruntime --copy-metadata onnx-asr --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --hidden-import profiling --hidden-import speech_detection --collect-all silero_vad --collect-all pedalboard App/UAFastConformer.py
+uv run python -m PyInstaller --noconfirm --clean --onedir --windowed --name UAFastConformerNew3 --contents-directory libs --collect-all onnx_asr --collect-all onnxruntime --copy-metadata onnx-asr --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --hidden-import profiling --hidden-import speech_detection --hidden-import whisper_logprobs --collect-all silero_vad --collect-all pedalboard App/UAFastConformer.py
 """
 import collections
 import sys
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -22,28 +23,68 @@ from PySide6.QtCore import QObject, Signal, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 from hotkeys_manager import HotkeyManager
 from pynput.keyboard import Controller as KbController
-from models_config import MODEL_TYPES, RECOMMENDED_CPU_QUANTIZATION, WHISPER_LANGUAGE, WHISPER_MODELS, ModelName
+from models_config import (MODEL_PATHS, MODEL_TYPES, RECOMMENDED_CPU_QUANTIZATION,
+                           WHISPER_LANGUAGE, WHISPER_MODELS, ModelName, local_model_dir)
 from overlay import Overlay
 from mic_button import MicButton, TrayIcon
 import speech_detection
 
+CPU_PROVIDER = "CPUExecutionProvider"
+CUDA_PROVIDER = "CUDAExecutionProvider"
+
+
+def available_onnx_providers() -> list[str]:
+    import onnxruntime  # noqa: PLC0415
+
+    return onnxruntime.get_available_providers()
+
+
+def choose_device(force_cpu: bool, model: ModelName,
+                  available_providers: Sequence[str]) -> tuple[list[str], str | None]:
+    """(провайдери onnxruntime, квантизація моделі).
+    CPU (force_cpu): int8 за RECOMMENDED_CPU_QUANTIZATION. GPU: CUDA і fp32 (None).
+    Якщо onnxruntime не має CUDA, GPU-режим переходить на CPU з попередженням."""
+    cpu_choice = ([CPU_PROVIDER], RECOMMENDED_CPU_QUANTIZATION[model])
+    if force_cpu:
+        return cpu_choice
+    if CUDA_PROVIDER not in available_providers:
+        print("(FORCE_CPU = False, але onnxruntime не має CUDA: працюю на CPU)", file=sys.stderr)
+        return cpu_choice
+    return [CUDA_PROVIDER, CPU_PROVIDER], None
+
+
+def preload_cuda_dlls(providers: Sequence[str]) -> None:
+    """Для GPU підвантажує DLL CUDA і cuDNN з pip-пакетів nvidia. Без цього onnxruntime
+    не створює CUDA-провайдер і мовчки працює на CPU."""
+    if CUDA_PROVIDER not in providers:
+        return
+    import onnxruntime  # noqa: PLC0415
+
+    onnxruntime.preload_dlls(directory="")
+
+
+def warn_if_cuda_unused(wanted: Sequence[str], used: Sequence[str]) -> None:
+    """Попереджає, якщо CUDA була потрібна, а модель працює без неї."""
+    if CUDA_PROVIDER in wanted and CUDA_PROVIDER not in used:
+        print("(CUDA не запустилась, модель працює на CPU у fp32: це повільно. "
+              "Перевірте драйвер і пакети nvidia-*, або поставте FORCE_CPU = True.)", file=sys.stderr)
+
+
 #TODO Після відправки цілого повідомлення. І ще раз пропускати все через модель.
-ACTIVE_MODEL = ModelName.NEMO_PARAKEET
+ACTIVE_MODEL = ModelName.PARAKEET_UK
 # --- Апаратний профіль ---------------------------------------------------
-FORCE_CPU = True
+FORCE_CPU = True                 # True - CPU (int8), False - GPU через CUDA (fp32), якщо вона є
 print(f"{FORCE_CPU=}")
-PROVIDERS = ["CPUExecutionProvider"] if FORCE_CPU else ["CUDAExecutionProvider", "CPUExecutionProvider"]
+PROVIDERS, QUANTIZATION = choose_device(FORCE_CPU, ACTIVE_MODEL, available_onnx_providers())
 
-QUANTIZATION = RECOMMENDED_CPU_QUANTIZATION[ACTIVE_MODEL] if FORCE_CPU else None
-
-print(f"{QUANTIZATION=},{RECOMMENDED_CPU_QUANTIZATION[ACTIVE_MODEL]=}")
+print(f"{PROVIDERS=},{QUANTIZATION=}")
 # --------------------------------------------------------------------------
 MODEL_TYPE = MODEL_TYPES[ACTIVE_MODEL]
 # Папка зі СПРАВЖНІМИ файлами моделі (не символічними посиланнями). onnxruntime 1.29
 # відхиляє модель із кешу Hugging Face: файл "encoder-model.onnx.data" там є symlink
 # на blobs/, тобто шлях виходить за папку моделі. Якщо папка є — модель вантажиться
 # з неї; якщо ні — як раніше, з кешу Hugging Face.
-LOCAL_MODEL_DIR = Path.home() / ".cache" / "voice_to_text" / MODEL_TYPE.replace("/", "--")
+LOCAL_MODEL_DIR = local_model_dir(ACTIVE_MODEL, MODEL_TYPE)
 EXPECTED_FILES = ("encoder-model.onnx", "decoder_joint-model.onnx", "vocab.txt", "config.json")
 
 HOTKEY = "shift+1"
@@ -532,9 +573,20 @@ class DictationApp:
                       file=sys.stderr)
 
     def _load_asr_model(self):
+        preload_cuda_dlls(PROVIDERS)
+        if ACTIVE_MODEL == ModelName.WHISPER_UK:
+            # Власний клас Whisper повертає logprobs, без них фільтр шуму не працює.
+            from whisper_logprobs import load_whisper_with_logprobs  # noqa: PLC0415
+            model = load_whisper_with_logprobs(LOCAL_MODEL_DIR, PROVIDERS, QUANTIZATION)
+            warn_if_cuda_unused(PROVIDERS, model.asr.providers_in_use())
+            return model
+
         import onnx_asr  # noqa: PLC0415
 
         model_dir = LOCAL_MODEL_DIR if LOCAL_MODEL_DIR.is_dir() else None
+        if model_dir is None and MODEL_PATHS.get(ACTIVE_MODEL) is not None:
+            # Модель лише локальна: MODEL_TYPE тут тип, а не назва для завантаження з Hugging Face.
+            raise FileNotFoundError(f"Немає папки моделі {ACTIVE_MODEL.value}: {LOCAL_MODEL_DIR}")
         return onnx_asr.load_model(MODEL_TYPE, model_dir, quantization=QUANTIZATION, providers=PROVIDERS)
 
     def _load_translator(self):
