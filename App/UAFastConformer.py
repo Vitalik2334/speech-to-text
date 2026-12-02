@@ -14,6 +14,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -21,13 +22,13 @@ from PySide6.QtCore import QObject, Signal, Qt, QTimer
 from PySide6.QtWidgets import QApplication
 from hotkeys_manager import HotkeyManager
 from pynput.keyboard import Controller as KbController
-from models_config import (MODEL_PATHS, MODEL_TYPES, RECOMMENDED_CPU_QUANTIZATION, WHISPER_LANGUAGE,
-                           WHISPER_MODELS, ModelName)
+from models_config import MODEL_TYPES, RECOMMENDED_CPU_QUANTIZATION, WHISPER_LANGUAGE, WHISPER_MODELS, ModelName
 from overlay import Overlay
+from mic_button import MicButton, TrayIcon
 import speech_detection
 
 #TODO Після відправки цілого повідомлення. І ще раз пропускати все через модель.
-ACTIVE_MODEL = ModelName.PARAKEET_UK
+ACTIVE_MODEL = ModelName.NEMO_PARAKEET
 # --- Апаратний профіль ---------------------------------------------------
 FORCE_CPU = True
 print(f"{FORCE_CPU=}")
@@ -38,7 +39,11 @@ QUANTIZATION = RECOMMENDED_CPU_QUANTIZATION[ACTIVE_MODEL] if FORCE_CPU else None
 print(f"{QUANTIZATION=},{RECOMMENDED_CPU_QUANTIZATION[ACTIVE_MODEL]=}")
 # --------------------------------------------------------------------------
 MODEL_TYPE = MODEL_TYPES[ACTIVE_MODEL]
-MODEL_PATH = MODEL_PATHS[ACTIVE_MODEL]   # None = onnx_asr качає з Hugging Face сам
+# Папка зі СПРАВЖНІМИ файлами моделі (не символічними посиланнями). onnxruntime 1.29
+# відхиляє модель із кешу Hugging Face: файл "encoder-model.onnx.data" там є symlink
+# на blobs/, тобто шлях виходить за папку моделі. Якщо папка є — модель вантажиться
+# з неї; якщо ні — як раніше, з кешу Hugging Face.
+LOCAL_MODEL_DIR = Path.home() / ".cache" / "voice_to_text" / MODEL_TYPE.replace("/", "--")
 EXPECTED_FILES = ("encoder-model.onnx", "decoder_joint-model.onnx", "vocab.txt", "config.json")
 
 HOTKEY = "shift+1"
@@ -150,6 +155,12 @@ class Events:
     def emit(self, name: str, **payload) -> None:
         for handler in self._subs.get(name, ()):
             handler(**payload)
+
+
+# Звідки почалась поточна диктовка. Від цього залежить, куди йде текст:
+# хоткей — оверлей і Ctrl+V; кнопка мікрофона — одразу в активне поле вводу.
+SOURCE_HOTKEY = "hotkey"
+SOURCE_MIC_BUTTON = "mic_button"
 
 
 class HotkeyBridge(QObject):
@@ -492,6 +503,9 @@ class DictationApp:
 
         self.bridge: HotkeyBridge | None = None
         self.hotkeys: HotkeyManager | None = None
+        self.mic_button: MicButton | None = None
+        self.tray: TrayIcon | None = None
+        self._session_source = SOURCE_HOTKEY
         self._timers: list[QTimer] = []
 
     # ---- завантаження ------------------------------------------------------
@@ -500,7 +514,7 @@ class DictationApp:
         provider_label = "CPU" if FORCE_CPU else "GPU (з fallback на CPU)"
         quant_label = QUANTIZATION or "fp32"
         print(f"Модель: {ACTIVE_MODEL.value} | провайдер: {provider_label} | квантизація: {quant_label}")
-        print(f"Завантаження моделі {MODEL_TYPE}" + (f" з {MODEL_PATH}" if MODEL_PATH else ""))
+        print(f"Завантаження моделі {MODEL_TYPE}")
         self.overlay.display("Завантаження моделі...", state="info")
 
         self.model = self._load_asr_model()
@@ -520,16 +534,8 @@ class DictationApp:
     def _load_asr_model(self):
         import onnx_asr  # noqa: PLC0415
 
-        if MODEL_PATH is None:
-            return onnx_asr.load_model(MODEL_TYPE, quantization=QUANTIZATION, providers=PROVIDERS)
-
-        missing = [name for name in EXPECTED_FILES if not (MODEL_PATH / name).is_file()]
-        if missing:
-            raise FileNotFoundError(
-                f"У {MODEL_PATH} бракує {missing}. Для {ACTIVE_MODEL.value} спершу виконайте:\n"
-                f"    uv run python App/ConvertHfParakeet.py --test-wav <фраза.wav>"
-            )
-        return onnx_asr.load_model(MODEL_TYPE, str(MODEL_PATH), quantization=QUANTIZATION, providers=PROVIDERS)
+        model_dir = LOCAL_MODEL_DIR if LOCAL_MODEL_DIR.is_dir() else None
+        return onnx_asr.load_model(MODEL_TYPE, model_dir, quantization=QUANTIZATION, providers=PROVIDERS)
 
     def _load_translator(self):
         from transformers import MarianMTModel, MarianTokenizer  # noqa: PLC0415
@@ -563,7 +569,7 @@ class DictationApp:
             return text
 
         print(" перекладаю...", end="", flush=True)
-        self.overlay.display("Перекладаю..." + self.translation_mode_suffix(), state="processing")
+        self._show_overlay("Перекладаю..." + self.translation_mode_suffix(), state="processing")
         try:
             return self.translate_text(text)
         except Exception as exc:  # noqa: BLE001
@@ -613,6 +619,13 @@ class DictationApp:
 
     # ---- вивід -------------------------------------------------------------
 
+    def _show_overlay(self, text: str, state: str = "info", autohide_ms: int | None = None) -> None:
+        """Оверлей показує стан лише хоткейній диктовці. Для диктовки з кнопки
+        мікрофона картки немає: текст іде просто в поле вводу."""
+        if self._session_source == SOURCE_MIC_BUTTON:
+            return
+        self.overlay.display(text, state, autohide_ms)
+
     def show_final_text(self, recognized: str, output: str) -> None:
         """Друкує в консоль і показує в оверлеї фінальний текст (або "(тиша)").
         recognized — розпізнане, output — що піде у вікно (після перекладу)."""
@@ -620,17 +633,21 @@ class DictationApp:
 
         if not output:
             print(clear_line + "(тиша)")
-            self.overlay.display("(тиша)", state="warning", autohide_ms=OVERLAY_TOO_SHORT_MS)
+            self._show_overlay("(тиша)", state="warning", autohide_ms=OVERLAY_TOO_SHORT_MS)
             return
 
         print(clear_line + output)
         if output != recognized:
             print(f"    оригінал (uk): {recognized}")
-        self.overlay.display(output, state="result", autohide_ms=OVERLAY_AUTOHIDE_MS)
+        self._show_overlay(output, state="result", autohide_ms=OVERLAY_AUTOHIDE_MS)
 
     def insert_text_into_active_window(self, text: str) -> None:
         """Вставляє текст в активне вікно: OUTPUT_MODE "paste" — через буфер
-        і Ctrl+V, інакше — посимвольно (і, за COPY_TO_CLIPBOARD, ще й у буфер)."""
+        і Ctrl+V, інакше — посимвольно (і, за COPY_TO_CLIPBOARD, ще й у буфер).
+        Диктовка з кнопки мікрофона завжди друкує посимвольно й не чіпає буфер."""
+        if self._session_source == SOURCE_MIC_BUTTON:
+            self.type_via_keystrokes(text)
+            return
         if AUTO_TYPE and OUTPUT_MODE == "paste":
             self.paste_via_clipboard(text)
             return
@@ -762,13 +779,13 @@ class DictationApp:
                 print(f"\n(помилка розпізнавання: {exc})", file=sys.stderr)
                 return
             state.commit_segment(segment, cut, audio)
-            self.overlay.display((state.full_text() or "Слухаю...") + self.translation_mode_suffix(),
-                                 state="listening")
+            self._show_overlay((state.full_text() or "Слухаю...") + self.translation_mode_suffix(),
+                               state="listening")
             return
 
         text = state.full_text(state.tail_text)
         self.events.emit("partial_text", text=text)
-        self.overlay.display((text or "Слухаю...") + self.translation_mode_suffix(), state="listening")
+        self._show_overlay((text or "Слухаю...") + self.translation_mode_suffix(), state="listening")
 
     def _finish_session(self, audio: np.ndarray, raw_audio: np.ndarray, muted_share: float,
                         window: np.ndarray, state: SessionTranscript, duration: float) -> None:
@@ -780,7 +797,7 @@ class DictationApp:
             self.events.emit("final_skipped")
         elif has_voiced_frames(window, state.speech_mask_slice(state.committed_samples)):
             print(" розпізнаю...", end="", flush=True)
-            self.overlay.display("Розпізнаю...", state="processing")
+            self._show_overlay("Розпізнаю...", state="processing")
             try:
                 final_tail = self.asr_pass(window, "фінал", duration)
             except Exception as exc:  # noqa: BLE001
@@ -826,7 +843,7 @@ class DictationApp:
 
                 if released and duration < MIN_SECONDS:
                     print("\r" + " " * 40 + "\r(занадто коротко, пропущено)")
-                    self.overlay.display("(занадто коротко)", state="warning", autohide_ms=OVERLAY_TOO_SHORT_MS)
+                    self._show_overlay("(занадто коротко)", state="warning", autohide_ms=OVERLAY_TOO_SHORT_MS)
                     return
                 if not released and duration < STEP_MIN_AUDIO_SEC:
                     continue
@@ -843,19 +860,47 @@ class DictationApp:
 
     # ---- хоткеї ------------------------------------------------------------
 
+    def on_hotkey_pressed(self) -> None:
+        if self.is_recording.is_set() or self.is_busy.is_set():
+            return
+        self._session_source = SOURCE_HOTKEY
+        self.on_press()
+
+    def on_hotkey_released(self) -> None:
+        # Відпускання хоткея не зупиняє запис, який почала кнопка мікрофона.
+        if self._session_source == SOURCE_HOTKEY:
+            self.on_release()
+
+    def on_mic_button_clicked(self) -> None:
+        """Перший клік починає запис, другий зупиняє його й друкує текст."""
+        if self.is_recording.is_set():
+            if self._session_source == SOURCE_MIC_BUTTON:
+                self.on_release()
+            return
+        if self.is_busy.is_set():
+            return
+        self._session_source = SOURCE_MIC_BUTTON
+        self.on_press()
+
+    def _set_mic_active(self, active: bool) -> None:
+        if self.mic_button is not None:
+            self.mic_button.set_active(active)
+
     def on_press(self) -> None:
         if self.is_recording.is_set() or self.is_busy.is_set():
             return
         self.wake_event.clear()
         self.is_recording.set()
         self.recorder.start()
+        self._set_mic_active(True)
         print("запис...", end="", flush=True)
-        self.overlay.display("Слухаю..." + self.translation_mode_suffix(), state="listening")
+        self._show_overlay("Слухаю..." + self.translation_mode_suffix(), state="listening")
         threading.Thread(target=self.run_dictation_session, daemon=True).start()
 
     def on_release(self) -> None:
         self.is_recording.clear()
         self.wake_event.set()
+        self._set_mic_active(False)
 
     def on_toggle_translate(self) -> None:
         if self.translate_enabled.is_set():
@@ -892,8 +937,8 @@ class DictationApp:
         # Методи підключаються ТУТ (а не в __init__), щоб зовнішні обгортки,
         # поставлені між __init__ і run(), уже були на місці.
         self.bridge = HotkeyBridge()
-        self.bridge.dictate_pressed.connect(self.on_press, Qt.QueuedConnection)
-        self.bridge.dictate_released.connect(self.on_release, Qt.QueuedConnection)
+        self.bridge.dictate_pressed.connect(self.on_hotkey_pressed, Qt.QueuedConnection)
+        self.bridge.dictate_released.connect(self.on_hotkey_released, Qt.QueuedConnection)
         self.bridge.translate_toggled.connect(self.on_toggle_translate, Qt.QueuedConnection)
 
         # Порожній таймер будить event loop, щоб Ctrl+C у консолі долітав до Python.
@@ -905,6 +950,16 @@ class DictationApp:
         self.hotkeys.start()
 
         self._start_timer(150, self.hotkeys.check_stuck)
+
+        # Програма живе в треї: закриття останнього вікна її не завершує.
+        self.qt_app.setQuitOnLastWindowClosed(False)
+        self.mic_button = MicButton()
+        self.mic_button.clicked.connect(self.on_mic_button_clicked)
+        self.tray = TrayIcon(self.mic_button)
+        self.tray.hotkeys_enabled_changed.connect(self.hotkeys.set_enabled)
+        self.tray.quit_requested.connect(self.shutdown)
+        self.tray.show()
+        self.mic_button.show()
 
         print(f"\nГотово. Тримайте [{HOTKEY.upper()}] — говоріть, відпустіть — отримаєте текст.")
         print(f"[{TRANSLATE_TOGGLE_HOTKEY.upper()}] — перемкнути режим переклад/оригінал.")
@@ -918,6 +973,8 @@ class DictationApp:
         print("\nЗупинено.")
         if self.hotkeys is not None:
             self.hotkeys.stop()
+        if self.tray is not None:
+            self.tray.hide()       # інакше іконка лишається в треї до наведення миші
         self.recorder.close()
         self.qt_app.quit()
 

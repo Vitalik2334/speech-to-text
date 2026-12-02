@@ -1,2 +1,3 @@
 # Локальні моделі (ONNX і ваги Hugging Face, гігабайти) — не в git
 models/
+.venv

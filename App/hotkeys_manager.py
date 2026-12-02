@@ -90,6 +90,7 @@ class HotkeyManager:
         self._pressed: set[int] = set()
         self._lock = threading.Lock()
         self._listener: pkb.Listener | None = None
+        self._enabled = True
 
     def add(self, combo: str, on_press: Callable[[], None],
             on_release: Callable[[], None] | None = None) -> None:
@@ -108,11 +109,29 @@ class HotkeyManager:
             self._listener.stop()
             self._listener = None
 
+    def set_enabled(self, enabled: bool) -> None:
+        """Вимкнений менеджер пропускає всі клавіші в ОС і не кличе колбеків.
+        Під час вимкнення хоткей, що зараз утримується, відпускається, щоб
+        диктовка не зависла."""
+        calls: list[Callable[[], None]] = []
+        with self._lock:
+            self._enabled = enabled
+            if not enabled:
+                self._pressed.clear()           # стан застаріє, поки хук мовчить
+                for hk in self._hotkeys:
+                    if hk.active and hk.on_release:
+                        calls.append(hk.on_release)
+                    hk.active = hk.blocked = False
+        for call in calls:
+            call()
+
     # ---- потік хуку: має відпрацювати якнайшвидше --------------------------
 
     def _filter(self, msg: int, data) -> bool:
         if data.flags & LLKHF_INJECTED:
             return False  # синтетичні події (наш друк тексту) стан не чіпають
+        if not self._enabled:
+            return False  # хоткеї вимкнено з трею: клавіші йдуть в ОС як є
 
         vk = data.vkCode
         is_down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
